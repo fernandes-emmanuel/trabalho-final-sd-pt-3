@@ -30,6 +30,7 @@ from mpcomm.transport.messages import (
     decode,
     encode,
 )
+from mpcomm.transport.reliable import RetransmissionPolicy
 from mpcomm.transport.udp import UdpEndpoint
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ class OfficeSettings:
     control_port: int
     faults: FaultProfile = field(default_factory=FaultProfile)
     timing: SessionTiming = field(default_factory=SessionTiming)
+    policy: RetransmissionPolicy = field(default_factory=RetransmissionPolicy)
     registration_timeout: float = 30.0
 
 
@@ -123,6 +125,7 @@ class OfficeNode:
             report_to=report_to,
             timing=self._settings.timing,
             ordering=ordering,
+            policy=self._settings.policy,
         )
         with self._dispatch_lock:
             with self._lock:

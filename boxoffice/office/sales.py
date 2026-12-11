@@ -16,6 +16,7 @@ from mpcomm.model import Address, Endpoint
 from mpcomm.ordering.total_order import Ordering
 from mpcomm.transport.channel import Channel
 from mpcomm.transport.messages import Packet
+from mpcomm.transport.reliable import RetransmissionPolicy
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class SalesSession:
         report_to: Endpoint,
         timing: SessionTiming,
         ordering: Ordering = Ordering.TOTAL,
+        policy: RetransmissionPolicy | None = None,
     ) -> None:
         self.session_id = session_id
         self.office_id = office_id
@@ -66,6 +68,7 @@ class SalesSession:
             channel=channel,
             deliver=self._replica.apply_delivered,
             ordering=ordering,
+            policy=policy,
         )
         self._opened = threading.Event()
         self._open_succeeded = False

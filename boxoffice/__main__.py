@@ -21,6 +21,7 @@ from mpcomm.membership.group_manager import run_group_manager
 from mpcomm.model import Endpoint
 from mpcomm.ordering.total_order import Ordering
 from mpcomm.transport.faults import FaultProfile
+from mpcomm.transport.reliable import RetransmissionPolicy
 
 DEFAULT_GROUP_MANAGER = "localhost:5680"
 DEFAULT_AUDITOR_PORT = 5678
@@ -48,7 +49,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="boxoffice",
-        description="Replicated ticket offices built on reliable FIFO group communication",
+        description="Replicated ticket offices built on reliable group communication "
+        "with FIFO or total (Lamport) ordering",
     )
     parser.add_argument("--log-level", default=_env("LOG_LEVEL", "info"))
     commands = parser.add_subparsers(dest="command", required=True)
@@ -80,6 +82,12 @@ def _add_office_command(commands) -> None:
         "--control-port",
         type=int,
         default=int(_env("CONTROL_PORT", str(DEFAULT_OFFICE_CONTROL_PORT))),
+    )
+    parser.add_argument(
+        "--give-up-after",
+        type=float,
+        default=float(_env("GIVE_UP_AFTER", str(RetransmissionPolicy().give_up_after))),
+        help="seconds without any sign of life before an office is declared unreachable",
     )
     _add_fault_options(parser)
     parser.set_defaults(handler=_run_office)
@@ -163,6 +171,8 @@ def _run_group_manager(args: argparse.Namespace) -> int:
 
 
 def _run_office(args: argparse.Namespace) -> int:
+    if args.give_up_after <= 0:
+        raise ValueError("--give-up-after must be positive")
     settings = OfficeSettings(
         name=args.name,
         group_manager=args.group_manager,
@@ -171,6 +181,7 @@ def _run_office(args: argparse.Namespace) -> int:
         udp_port=args.udp_port,
         control_port=args.control_port,
         faults=_fault_profile(args),
+        policy=RetransmissionPolicy(give_up_after=args.give_up_after),
     )
     OfficeNode(settings).run()
     return 0

@@ -125,6 +125,34 @@ flowchart TB
 | Multicast confiável FIFO | `mpcomm/transport/reliable.py` | Garante as premissas do algoritmo: sem perda, sem duplicata, FIFO |
 | Transporte | `mpcomm/transport/udp.py`, `faults.py` | Sockets UDP e injeção de falhas |
 
+### Ciclo de um pedido com ordem total
+
+```mermaid
+sequenceDiagram
+    participant C as Cliente
+    participant SP as Bilheteria São Paulo
+    participant RJ as Bilheteria Rio
+    participant TK as Bilheteria Tóquio
+    C->>SP: Reserve(A1, ana) [gRPC]
+    Note over SP: L ← L+1 = 7, carimbo (7,0)
+    SP-)SP: MSG (7,0)
+    SP-)RJ: MSG (7,0)
+    SP-)TK: MSG (7,0)
+    Note over SP,TK: cada bilheteria põe (7,0) na fila e envia ACK por multicast
+    RJ-)SP: ACK (7,0)
+    TK-)SP: ACK (7,0)
+    Note over SP: (7,0) na cabeça da fila e com ACK de todos → aplica no mapa
+    SP-->>C: accepted
+    Note over RJ,TK: aplicam (7,0) quando ele chegar à cabeça das suas filas
+```
+
+Como na Parte 2, a bilheteria não aplica o comando direto no mapa local: ela o envia ao grupo,
+inclusive a si mesma, e só responde ao cliente depois de aplicá-lo. A diferença é **quando** o
+comando é aplicado. Na Parte 2, cada réplica aplicava assim que a mensagem chegava; agora, só
+quando ela está na cabeça da fila de prioridade e todos os membros já a confirmaram. Para
+simplificar, o diagrama mostra só os ACKs que chegam a São Paulo vindos das outras bilheterias
+(São Paulo também confirma a própria mensagem) e omite os ACKs do transporte.
+
 ## Detalhes de implementação
 
 ### Mensagens da ordenação total
@@ -163,6 +191,22 @@ houver comandos de outras em andamento. O fechamento acontece em duas fases:
    mais aparecer. Só então a sessão envia o `END` do transporte FIFO, espera os ACKs de transporte
    e manda o *snapshot* ao auditor.
 
+```mermaid
+sequenceDiagram
+    participant A as Auditor
+    participant B as Cada bilheteria
+    participant G as Grupo
+    A->>B: CloseSession [gRPC]
+    Note over B: para de aceitar pedidos
+    B-)G: end totalmente ordenado (carimbo maior que todos os seus comandos)
+    G-)B: end de todos os membros, entregues em ordem total
+    Note over B: fase 1 concluída: nenhum comando pode mais chegar
+    B-)G: END do transporte FIFO
+    G-)B: END de todos + ACKs de transporte pendentes
+    Note over B: fase 2 concluída: nada mais em trânsito
+    B->>A: SubmitSnapshot (digest, log, métricas) [gRPC]
+```
+
 ### Concorrência
 
 - **Ordem fixa de locks:** emissão → ordem total → envio → transporte. A thread de recepção nunca
@@ -172,7 +216,24 @@ houver comandos de outras em andamento. O fechamento acontece em duas fases:
 - **Um único lock de emissão** cobre "verificar se a venda está aberta e carimbar e enviar o
   comando". Isso garante que nenhum comando seja emitido depois do `end` da própria bilheteria.
 
-### Melhorias em relação à Parte 2
+### Melhorias no código-base
+
+#### Herdadas das Partes 1 e 2
+
+- **Detecção de bilheterias inalcançáveis por silêncio.** Uma bilheteria que fica
+  `give_up_after` segundos (30 s por padrão, opção `--give-up-after` ou variável
+  `BOXOFFICE_GIVE_UP_AFTER`) **sem dar nenhum sinal de vida**, nem dados nem ACKs, enquanto há
+  mensagens esperando por ela, é declarada inalcançável pelo transporte. O critério é o silêncio
+  da bilheteria, e não o tempo de uma única mensagem pendente: sob perda alta, os ACKs de uma
+  mensagem podem se perder por muito tempo seguido sem que a bilheteria esteja fora do ar. O
+  efeito disso sobre a ordem total está em
+  [Premissas e o que acontece quando elas falham](#premissas-e-o-que-acontece-quando-elas-falham).
+- **Docker com o resolvedor DNS nativo do gRPC** (`GRPC_DNS_RESOLVER=native`), e o auditor trata
+  `DEADLINE_EXCEEDED` como "ainda não disponível" enquanto espera as bilheterias se registrarem.
+- Entrega confiável e FIFO sobre UDP, RTO adaptativo, injeção de falhas, gRPC no lugar de
+  sockets com `pickle` e configuração por argumentos ou variáveis de ambiente.
+
+#### Novas nesta parte
 
 - **Pacotes que chegam antes da abertura da sessão.** As bilheterias abrem a sessão uma após a
   outra. Antes, um `HELLO` que chegava a uma bilheteria ainda não aberta era descartado e só voltava
@@ -237,6 +298,22 @@ aplicam a mesma sequência de comandos:
 | Membros não falham | Não garantido | **Segurança preservada, vivacidade perdida:** sem o ACK de um membro, a fila para de andar. Nenhuma réplica diverge, mas a venda fica bloqueada até o fim do prazo da sessão, que é registrada como incompleta |
 | Máquina de estados determinística | Domínio sem relógio, aleatoriedade ou I/O | — |
 
+**Bilheteria inalcançável.** Depois de `give_up_after` segundos de silêncio, o transporte declara
+a bilheteria inalcançável e para de retransmitir para ela, para não gastar rede à toa. A ordem
+total, porém, **continua exigindo o ACK dela** e não a retira do grupo. Descartar um membro sem um
+protocolo de *view change* quebraria o item 2 da prova: se as outras deixassem de esperar o ACK
+dela, um comando que ela enviou com carimbo menor, ainda em trânsito, poderia chegar depois que
+elas já tivessem entregado comandos com carimbo maior, e as réplicas deixariam de aplicar a mesma
+sequência. Assim, uma suspeita, certa ou errada, só pode **bloquear** a venda, nunca fazer as réplicas
+divergirem. Na prática:
+
+- os pedidos que esperam pela ordem total expiram depois de 10 s, e o cliente recebe
+  `FAILED_PRECONDITION`;
+- no fechamento, a fase 1 não termina, a sessão expira (120 s) e o *snapshot* é enviado marcado
+  como incompleto;
+- o auditor registra a sessão como incompleta, e o que já foi aplicado continua idêntico em todas
+  as réplicas.
+
 ## Evidências experimentais
 
 ### Comparação FIFO × ordem total
@@ -273,21 +350,60 @@ xychart-beta
 - **Ordem total: 50 de 50 sessões consistentes** (10.000 comandos), em todos os cenários,
   inclusive com 10% de perda. Nenhum assento vendido duas vezes, nenhum cliente informado de forma
   contraditória, e os logs das 5 réplicas são idênticos posição a posição.
-- **FIFO: 10 de 50**, todas no cenário sem latência, em que a ordem coincide "por sorte". Com
-  qualquer latência, nenhuma sessão termina consistente, e o overbooking cresce com a distância.
+- **FIFO: 10 de 50**, todas no cenário sem latência, em que a ordem coincide "por sorte": com tudo
+  em localhost, quase sempre cada comando chega a todas as bilheterias antes do próximo pedido
+  concorrente. Nada garante isso, e em outras execuções, principalmente em máquinas mais
+  carregadas, a FIFO ainda diverge de vez em quando mesmo sem atraso injetado. Com qualquer
+  latência, nenhuma sessão termina consistente, e o overbooking cresce com a distância.
 - Nos dois modos, todo comando chega a toda réplica ("sessões completas" = 100%). **A divergência
   da FIFO não vem de perda de mensagens, e sim da ordem de entrega.**
 
 ### Cenário geográfico com Docker
 
 O mesmo cenário da Parte 2: cinco bilheterias, com São Paulo, Rio e Belo Horizonte a 2 ms entre si
-e Lisboa e Tóquio a 120 ms ± 60 ms e com 5% de perda, aplicados com `tc netem` no kernel. Foram 3
-sessões automáticas de 30 comandos por bilheteria em cada modo:
+e Lisboa e Tóquio a 120 ms ± 60 ms e com 5% de perda, aplicados com `tc netem` no kernel de cada
+contêiner.
+
+```mermaid
+flowchart LR
+    subgraph T ["Ferramentas"]
+        AU[auditor]
+        CL[client]
+    end
+    subgraph A ["Região A: netem 2 ms ± 1 ms"]
+        SP[office-sao-paulo]
+        RJ[office-rio]
+        BH[office-belo-horizonte]
+    end
+    subgraph B ["Região B: netem 120 ms ± 60 ms, 5% de perda"]
+        LX[office-lisboa]
+        TK[office-toquio]
+    end
+    GM[(group-manager)]
+    T -.->|gRPC| A
+    T -.->|gRPC| B
+    A <==>|"UDP: comandos e ACKs<br/>(ordem total e transporte)"| B
+    A -.->|"gRPC: registro"| GM
+    B -.->|"gRPC: registro"| GM
+```
+
+Linhas tracejadas são chamadas gRPC: o auditor abre e fecha as sessões e coleta os *snapshots*,
+o cliente faz pedidos (`reserve`, `race`, `map`) e as bilheterias se registram no group manager.
+A linha dupla é o tráfego UDP do multicast entre as bilheterias, onde a latência entre as regiões
+pesa no protocolo de ordenação.
+
+Foram 3 sessões automáticas de 30 comandos por bilheteria em cada modo:
 
 | Ordenação | Sessões consistentes | Estados distintos | Assentos com overbooking | Resultados divergentes | Latência média | Pacotes por comando |
 |---|---:|---:|---:|---:|---:|---:|
 | FIFO | 0/3 | 5, 5, 5 | 9, 7, 5 | 28, 22, 19 | 0,3 ms | ~14 |
 | **total** | **3/3** | 1, 1, 1 | 0, 0, 0 | 0, 0, 0 | ~1,0 s | ~77 |
+
+Os dados brutos estão em [`results/docker-fifo.json`](results/docker-fifo.json) e
+[`results/docker-total.json`](results/docker-total.json). A latência da FIFO é de só 0,3 ms
+porque a bilheteria aplica o próprio comando assim que ele volta pela interface de *loopback*, onde
+o `netem` não atua (ele foi aplicado na `eth0`). Na ordem total, o mesmo comando precisa do ACK de
+Lisboa e de Tóquio, na outra região, antes de ser aplicado.
 
 A corrida pelo A1 entre São Paulo e Tóquio, que na Parte 2 terminava com os dois clientes
 "aceitos", agora tem um único vencedor reconhecido por todas as réplicas:
@@ -387,10 +503,12 @@ pip install -e ".[dev]"
 ```bash
 boxoffice local --offices 5 --sessions 3 --commands 40 --delay-ms 20 --jitter-ms 20
 boxoffice local --offices 5 --sessions 3 --commands 40 --delay-ms 20 --jitter-ms 20 --ordering fifo
-python benchmarks/consistency_experiment.py --sessions 10          # reproduz a tabela acima (~4 min)
+python benchmarks/consistency_experiment.py --json results/consistency.json   # reproduz a tabela (~4 min)
 ```
 
 A ordenação padrão é `total`. Com `--ordering fifo`, o sistema volta ao comportamento da Parte 2.
+O tempo de silêncio até uma bilheteria ser declarada inalcançável é ajustado com
+`boxoffice office --give-up-after SEGUNDOS` (padrão: 30).
 
 ### Terminais separados
 
@@ -413,6 +531,11 @@ docker compose run --rm auditor                                        # ordem t
 docker compose run --rm auditor boxoffice auditor --offices 5 --ordering fifo   # para comparar
 ```
 
+A imagem usa o resolvedor DNS nativo do gRPC (`GRPC_DNS_RESOLVER=native`). Em algumas instalações
+do Docker, o resolvedor padrão (c-ares) leva cerca de 6 s para resolver os nomes dos serviços, o
+que estourava o prazo de 5 s das chamadas gRPC. Por precaução, o auditor também trata
+`DEADLINE_EXCEEDED` como "ainda não disponível" enquanto espera as bilheterias se registrarem.
+
 Em outro terminal, com a venda aberta:
 
 ```bash
@@ -423,8 +546,8 @@ docker compose run --rm client --office office-lisboa:5679 map
 Sessões automáticas comparando os dois modos:
 
 ```bash
-docker compose run --rm auditor boxoffice auditor --offices 5 --ordering fifo --sessions 3 --commands 30 --keep-group
-docker compose run --rm auditor boxoffice auditor --offices 5 --ordering total --sessions 3 --commands 30
+docker compose run --rm auditor boxoffice auditor --offices 5 --ordering fifo --sessions 3 --commands 30 --report results/docker-fifo.json --keep-group
+docker compose run --rm auditor boxoffice auditor --offices 5 --ordering total --sessions 3 --commands 30 --report results/docker-total.json
 docker compose down
 ```
 
@@ -434,7 +557,7 @@ Em máquinas reais ou na nuvem, os comandos são os mesmos da Parte 2. Basta inf
 ## Testes
 
 ```bash
-pytest -v                  # 107 testes
+pytest -v                  # 109 testes, incluindo processos reais
 pytest -m "not integration"
 ruff check . && ruff format --check .
 ```
@@ -447,7 +570,7 @@ ruff check . && ruff format --check .
 | `tests/test_integration.py` | Implantação completa com perda e atraso: ordem total consistente; FIFO completo |
 | `tests/test_audit.py` | Métricas do auditor, inclusive latência e pacotes por comando |
 | `tests/test_domain.py` | Regras do mapa de assentos, efeito da ordem no estado final, réplica e latência |
-| `tests/test_reliable.py` e outros | Multicast confiável FIFO, injetor de falhas, mensagens e membership |
+| `tests/test_reliable.py` e outros | Multicast confiável FIFO em rede simulada determinística, detecção de inalcançáveis sem falso positivo para quem continua se comunicando, injetor de falhas, mensagens e membership |
 
 A CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) executa o lint e os testes no Ubuntu
 e no Windows, com Python 3.12 e 3.14, e sobe as cinco bilheterias com Docker Compose.
@@ -468,7 +591,9 @@ e no Windows, com Python 3.12 e 3.14, e sobe as cinco bilheterias com Docker Com
 │   ├── auditor/                     auditoria e métricas de custo
 │   ├── client.py                    cliente de linha de comando
 │   └── launcher.py                  implantação local
-├── benchmarks/consistency_experiment.py
+├── benchmarks/consistency_experiment.py   experimento FIFO × ordem total
+├── results/                         dados brutos dos experimentos (JSON)
+├── scripts/generate_protos.py       gera os stubs gRPC a partir de protos/
 ├── tests/
 ├── Dockerfile, docker-compose.yml, docker/entrypoint.sh
 └── .github/workflows/ci.yml
@@ -483,3 +608,6 @@ e no Windows, com Python 3.12 e 3.14, e sobe as cinco bilheterias com Docker Com
 - **Custo O(N²) por comando e latência do membro mais lento**, como discutido acima.
 - As leituras locais (`map`) podem estar defasadas em relação a comandos ainda em ordenação.
 - O group manager continua sendo um ponto único de falha, e os canais gRPC não são cifrados.
+- A detecção de inalcançáveis é por tempo limite, como todo detector de falhas num sistema
+  assíncrono: sob perda extrema, uma bilheteria viva ainda pode ser suspeita. Com ordem total, isso
+  bloqueia a sessão, que termina marcada como incompleta, mas não causa divergência.

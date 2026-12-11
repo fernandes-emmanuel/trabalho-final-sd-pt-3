@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 
 OFFICE_POLL_INTERVAL = 0.5
 WORKLOAD_MARGIN = 60.0
+NOT_READY_YET = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
 
 
 class AuditorError(Exception):
@@ -175,7 +176,7 @@ class SalesAuditor:
         try:
             return self._group_manager.list_peers()
         except grpc.RpcError as error:
-            if error.code() != grpc.StatusCode.UNAVAILABLE:
+            if error.code() not in NOT_READY_YET:
                 raise
             return []
 
